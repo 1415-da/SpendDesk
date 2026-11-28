@@ -1,2 +1,61 @@
-import Link from 'next/link';import { and, desc, eq, isNull, sql } from 'drizzle-orm';import { db } from '@/lib/db';import { getSession } from '@/lib/auth';import { requests,alerts } from '@/lib/schema';import { money } from '@/lib/requests';
-export default async function Dashboard(){const s=await getSession();if(!s||!db)return <div><h1>Connect your database</h1><p>Set DATABASE_URL and run the migrations to open your workspace.</p></div>;const rows=await db.select().from(requests).where(and(eq(requests.workspaceId,s.workspaceId),isNull(requests.deletedAt))).orderBy(desc(requests.createdAt)).limit(50);const pending=rows.filter(r=>r.status==='pending');const flagged=rows.filter(r=>r.flags.length);const total=pending.reduce((n,r)=>n+r.amountMinor,0);const openAlerts=await db.select().from(alerts).where(and(eq(alerts.workspaceId,s.workspaceId),isNull(alerts.resolvedAt))).limit(4);return <main><div style={{display:'flex',justifyContent:'space-between',alignItems:'end',marginBottom:30}}><div><p className="overline">Your workspace · {new Date().toLocaleDateString('en-IN',{weekday:'long',day:'numeric',month:'long'})}</p><h1 className="serif" style={{fontSize:52,fontWeight:400,margin:'5px 0'}}>Good morning, {s.user.name.split(' ')[0]}.</h1><p style={{color:'var(--soft)',margin:0}}>A quick look at what needs your attention.</p></div><Link className="pill dark" href="/dashboard/new">＋ &nbsp; New request</Link></div>{rows.length===0&&<div className="card" style={{padding:'30px 36px',marginBottom:24,background:'#f0ecf8',display:'flex',justifyContent:'space-between',alignItems:'center'}}><div><p className="overline">A good first step</p><h2 className="serif" style={{fontSize:34,fontWeight:400,margin:'8px 0'}}>Connect Claude in 2 minutes</h2><p style={{color:'var(--soft)'}}>Let Claude prepare a claim or invoice for your team to review.</p></div><Link className="pill" href="/connect">Connect Claude ↗</Link></div>}<section style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:13,marginBottom:26}}>{[['Pending value',money(total)],['Flagged',String(flagged.length)],['Approved this month',String(rows.filter(r=>r.status==='approved').length)],['Needs attention',String(openAlerts.length)]].map(([k,v])=><div className="card" key={k} style={{padding:20}}><div className="overline">{k}</div><div style={{fontSize:26,fontWeight:600,fontVariantNumeric:'tabular-nums',marginTop:12}}>{v}</div></div>)}</section>{openAlerts.length>0&&<section className="card" style={{padding:20,marginBottom:24}}><div className="overline">Needs attention</div>{openAlerts.map(a=><p key={a.id} style={{margin:'12px 0 0'}}>• &nbsp;{a.message}</p>)}</section>}<section className="card" style={{padding:'21px 24px'}}><div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}><div><div className="overline">The request ledger</div><h2 className="serif" style={{fontWeight:400,fontSize:31,margin:'4px 0'}}>Recent requests</h2></div><span style={{color:'var(--soft)',fontSize:13}}>{rows.length} shown</span></div><div style={{display:'flex',gap:8,margin:'12px 0 5px',flexWrap:'wrap'}}>{['All requests','Expense claims','Vendor bills','Purchases','Cards'].map((x,i)=><span key={x} style={{padding:'7px 12px',background:i===0?'var(--lavender)':'transparent',borderRadius:99,fontSize:13}}>{x}</span>)}</div>{rows.length===0?<div style={{padding:'34px 0',color:'var(--soft)'}}>Nothing waiting on you. Nice. <Link href="/connect" style={{color:'var(--forest)',textDecoration:'underline'}}>Connect Claude to get started.</Link></div>:<div style={{overflowX:'auto'}}><table style={{borderCollapse:'collapse',width:'100%',minWidth:700,textAlign:'left'}}><thead><tr className="overline">{['Request','Type','Department','Status','Amount'].map(x=><th key={x} style={{padding:'14px 10px',fontWeight:600}}>{x}</th>)}</tr></thead><tbody>{rows.map(r=><tr key={r.id} style={{borderTop:'1px solid var(--hair)'}}><td style={{padding:'15px 10px'}}><Link href={`/dashboard/requests/${r.id}`} className="serif" style={{fontSize:22}}>{r.title}</Link><div style={{fontSize:12,color:'var(--soft)',marginTop:3}}>{r.createdVia==='claude'?'From Claude · ':''}{r.flags.length>0?'⚑ Flagged':''}</div></td><td style={{padding:'15px 10px',color:'var(--soft)'}}>{r.type.replaceAll('_',' ')}</td><td style={{padding:'15px 10px'}}>{r.department||'—'}</td><td style={{padding:'15px 10px'}}><span className={`status ${r.status}`}>{r.status.replace('_',' ')}</span></td><td style={{padding:'15px 10px',fontVariantNumeric:'tabular-nums'}}>{money(r.amountMinor,r.currency)}</td></tr>)}</tbody></table></div>}</section></main>}
+import Link from 'next/link';
+import { Suspense } from 'react';
+import { and, desc, eq, gt, isNull, lt, or, sql } from 'drizzle-orm';
+import { db } from '@/lib/db';
+import { getSession } from '@/lib/auth';
+import { requests, alerts } from '@/lib/schema';
+import { money } from '@/lib/requests';
+
+const PAGE_SIZE = 25;
+const encodeCursor = (createdAt: Date, id: string) => Buffer.from(`${createdAt.toISOString()}|${id}`).toString('base64url');
+const decodeCursor = (value?: string) => {
+  if (!value) return null;
+  try {
+    const [date, id] = Buffer.from(value, 'base64url').toString().split('|');
+    const createdAt = new Date(date);
+    if (!id || !/^[0-9a-f-]{36}$/i.test(id) || Number.isNaN(createdAt.getTime())) return null;
+    return { createdAt, id };
+  } catch { return null; }
+};
+
+type Session=NonNullable<Awaited<ReturnType<typeof getSession>>>;
+async function DashboardContent({session,rawCursor}:{session:Session;rawCursor?:string}) {
+  if (!db) return <main><h1>Connect your database</h1><p>Set DATABASE_URL and run the migrations to open your workspace.</p></main>;
+  const cursor = decodeCursor(rawCursor);
+  const where = and(
+    eq(requests.workspaceId, session.workspaceId),
+    isNull(requests.deletedAt),
+    cursor ? or(lt(requests.createdAt, cursor.createdAt), and(eq(requests.createdAt, cursor.createdAt), lt(requests.id, cursor.id))) : undefined,
+  );
+  const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0,0,0,0);
+  const [pageRows, summaryRows, alertSummary, alertRows] = await Promise.all([
+    db.select().from(requests).where(where).orderBy(desc(requests.createdAt), desc(requests.id)).limit(PAGE_SIZE + 1),
+    db.select({
+      pendingMinor: sql<number>`coalesce(sum(case when ${requests.status} = 'pending' then ${requests.amountMinor} else 0 end), 0)`,
+      flagged: sql<number>`count(*) filter (where coalesce(array_length(${requests.flags}, 1), 0) > 0)`,
+      approvedThisMonth: sql<number>`count(*) filter (where ${requests.status} = 'approved' and ${requests.updatedAt} >= ${monthStart})`,
+    }).from(requests).where(and(eq(requests.workspaceId, session.workspaceId), isNull(requests.deletedAt))),
+    db.select({count:sql<number>`count(*)`}).from(alerts).where(and(eq(alerts.workspaceId, session.workspaceId), isNull(alerts.resolvedAt))),
+    db.select().from(alerts).where(and(eq(alerts.workspaceId,session.workspaceId),isNull(alerts.resolvedAt))).limit(4),
+  ]);
+  const hasMore = pageRows.length > PAGE_SIZE;
+  const rows = pageRows.slice(0, PAGE_SIZE);
+  const summary = summaryRows[0];
+  const kpis = [['Pending value', money(Number(summary?.pendingMinor || 0))], ['Flagged', String(summary?.flagged || 0)], ['Approved this month', String(summary?.approvedThisMonth || 0)], ['Needs attention', String(alertSummary[0]?.count || 0)]];
+  const nextCursor = hasMore && rows.length ? encodeCursor(rows[rows.length-1].createdAt, rows[rows.length-1].id) : null;
+  return <main className="dashboard-page">
+    <header className="dashboard-heading"><div><p className="overline">{session.user.name.split(' ')[0]} · {new Date().toLocaleDateString('en-IN',{weekday:'long',day:'numeric',month:'long'})}</p><h1>Spend, in view.</h1><p>Here’s what’s waiting for your team.</p></div><Link className="pill" href="/dashboard/new">＋ &nbsp; New request</Link></header>
+    {rows.length===0&&<section className="card empty-panel"><div><p className="overline">A good first step</p><h2>Nothing waiting on you. Nice.</h2><p>Connect Claude to prepare your first claim or invoice for review.</p></div><Link className="pill" href="/connect">Connect Claude</Link></section>}
+    <section className="kpi-grid" aria-label="Spend overview">{kpis.map(([label,value])=><article className="card kpi-card" key={label}><p className="overline">{label}</p><div className="kpi-value">{value}</div></article>)}</section>
+    {alertRows.length>0&&<section className="attention-panel"><p className="overline">Needs attention</p>{alertRows.map(alert=><p key={alert.id}>{alert.message}</p>)}</section>}
+    <section className="card ledger-card"><header className="ledger-heading"><div><p className="overline">Workspace record</p><h2>Recent requests</h2></div><span className="muted" style={{fontSize:13}}>{rows.length} shown · page size {PAGE_SIZE}</span></header><nav className="request-tabs" aria-label="Request type filter"><span className="selected">All requests</span><span>Expense claims</span><span>Vendor bills</span><span>Purchases</span><span>Cards</span></nav>{rows.length===0?<p className="muted" style={{padding:'26px 0'}}>New requests will appear here when you or Claude adds them.</p>:<div className="editorial-table-wrap"><table className="editorial-table"><thead><tr><th>Request</th><th>Type</th><th>Department</th><th>Status</th><th>Amount</th></tr></thead><tbody>{rows.map(request=><tr key={request.id}><td><Link className="request-title" prefetch href={`/dashboard/requests/${request.id}`}>{request.title}</Link><div className="request-subline">{request.createdVia==='claude'?'From Claude · ':''}{request.flags.length>0?'Flagged for review':''}</div></td><td className="muted">{request.type.replaceAll('_',' ')}</td><td>{request.department||'—'}</td><td><span className={`status ${request.status}`}>{request.status.replace('_',' ')}</span></td><td>{money(request.amountMinor,request.currency)}</td></tr>)}</tbody></table></div>}
+      {nextCursor&&<nav className="cursor-pagination" aria-label="Request pages"><Link className="pill secondary" prefetch href={`/dashboard?cursor=${nextCursor}`}>Older requests →</Link></nav>}
+    </section>
+  </main>;
+}
+
+export default async function Dashboard({searchParams}:{searchParams:Promise<{cursor?:string}>}) {
+  const [session,params]=await Promise.all([getSession(),searchParams]);
+  if(!session)return <main><h1>Connect your database</h1><p>Sign in to open your workspace.</p></main>;
+  return <Suspense fallback={<div className="skeleton-block skeleton-table" aria-label="Loading dashboard" aria-busy="true"/>}><DashboardContent session={session} rawCursor={params.cursor}/></Suspense>;
+}

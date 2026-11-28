@@ -20,9 +20,9 @@ People ── Next.js App Router ── TypeScript rules/actions
 
 Requirements: Node.js 20+, npm, a Neon Postgres database.
 
-1. Clone this repository and run `npm install`.
-2. Create a Neon project and copy its pooled connection string into `.env.local` as `DATABASE_URL`.
-3. Copy `.env.example` to `.env.local`; set `NEXT_PUBLIC_APP_URL=http://localhost:3000`, a long random `CRON_SECRET`, and optionally `DEMO_PASSWORD`.
+1. Clone this repository, run `npm install`, and copy `.env.example` to `.env.local`.
+2. Create a Neon project and set its **pooled** connection string (`-pooler` hostname) in `.env.local` as `DATABASE_URL`. The app uses Neon’s serverless HTTP driver.
+3. Set `NEXT_PUBLIC_APP_URL=http://localhost:3000`, a long random `CRON_SECRET`, and optionally `DEMO_PASSWORD` in `.env.local`.
 4. Run `npm run db:generate` then `npm run db:migrate`.
 5. Run `npm run seed` to add the demo user and example workspace data.
 6. Run `npm run dev` and visit http://localhost:3000.
@@ -30,6 +30,8 @@ Requirements: Node.js 20+, npm, a Neon Postgres database.
 Demo login: `demo@spenddesk.app` / `Demo@12345` (unless `DEMO_PASSWORD` is set). Seeding prints the MCP URL and the configured demo password.
 
 ## Database and deploy
+
+The Neon database endpoint currently uses AWS `us-east-2`; Vercel functions are pinned to `cle1` (Cleveland, Ohio), the Vercel region closest to that Neon region. Keep the function and database regions paired to reduce database round-trip latency if the Neon project is moved.
 
 1. Create a free Neon Postgres project and copy the pooled connection string.
 2. Push this repository to a Git provider and import it into Vercel on the Hobby plan.
@@ -70,4 +72,6 @@ Open `/connect` after signing in and copy the workspace MCP URL. It contains a s
 
 ## Quality commands
 
-`npm run typecheck`, `npm run lint`, and `npm test`.
+`npm run typecheck`, `npm run lint`, and `npm test`. Run `npm run perf:smoke` with the production server running to measure warm page and MCP timings. It creates a temporary session and MCP request, then removes them.
+
+Warm up the database and app before recording the demo.
